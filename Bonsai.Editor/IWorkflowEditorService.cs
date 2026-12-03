@@ -20,6 +20,10 @@ namespace Bonsai.Editor
 
         DirectoryInfo EnsureExtensionsDirectory();
 
+        DirectoryInfo GetExtensionsDirectory();
+
+        void OnExtensionsDirectoryCreated();
+
         WorkflowBuilder LoadWorkflow(string fileName);
 
         void NavigateTo(WorkflowEditorPath workflowPath, NavigationPreference navigationPreference = default);

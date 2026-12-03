@@ -128,6 +128,21 @@ namespace Bonsai.Editor.Tests
 
         public DirectoryInfo EnsureExtensionsDirectory() => null;
 
+        // the folder which stands in for the Extensions folder of the project, or a null
+        // reference for a workflow which has not been saved to a file
+        public DirectoryInfo ExtensionsDirectory { get; set; }
+
+        public DirectoryInfo GetExtensionsDirectory() => ExtensionsDirectory;
+
+        public int ExtensionsDirectoryCreatedNotifications { get; private set; }
+
+        public void OnExtensionsDirectoryCreated()
+        {
+            ExtensionsDirectoryCreatedNotifications++;
+        }
+
+        public int ValidateWorkflowRequests { get; private set; }
+
         public WorkflowBuilder LoadWorkflow(string fileName) => null;
 
         public void NavigateTo(WorkflowEditorPath workflowPath, NavigationPreference navigationPreference = default)
@@ -146,7 +161,11 @@ namespace Bonsai.Editor.Tests
         {
         }
 
-        public bool ValidateWorkflow() => true;
+        public bool ValidateWorkflow()
+        {
+            ValidateWorkflowRequests++;
+            return true;
+        }
 
         public void RefreshEditor()
         {

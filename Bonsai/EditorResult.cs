@@ -6,6 +6,7 @@
         ManagePackages,
         ExportPackage,
         OpenGallery,
-        ReloadEditor
+        ReloadEditor,
+        InstallPackage
     }
 }

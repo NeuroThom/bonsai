@@ -34,6 +34,7 @@ namespace Bonsai
         const string CheckCommand = "--check";
         const string ReloadEditorCommand = "--reload-editor";
         const string GalleryCommand = "--gallery";
+        const string InstallPackageCommand = "--install-package";
         const string DebugCommand = "--debug";
         const string PipeCommand = "--@pipe";
         const string RepositoryPath = "Packages";
@@ -62,6 +63,7 @@ namespace Bonsai
             var exportImage = false;
             var check = false;
             var updatePackages = false;
+            var installRequest = default(string);
             var launchResult = default(EditorResult);
             var initialFileName = default(string);
             var fileNameIndex = -1;
@@ -88,6 +90,12 @@ namespace Bonsai
             parser.RegisterCommand(ExportPackageCommand, () => { launchResult = EditorResult.ExportPackage; bootstrap = false; });
             parser.RegisterCommand(ReloadEditorCommand, () => { launchResult = EditorResult.ReloadEditor; bootstrap = false; });
             parser.RegisterCommand(GalleryCommand, () => { launchResult = EditorResult.OpenGallery; bootstrap = false; });
+            parser.RegisterCommand(InstallPackageCommand, request =>
+            {
+                launchResult = EditorResult.InstallPackage;
+                installRequest = request;
+                bootstrap = false;
+            });
             parser.RegisterCommand(EditorScaleCommand, scale => editorScale = float.Parse(scale, CultureInfo.InvariantCulture));
             parser.RegisterCommand(PackageManagerCommand, option =>
             {
@@ -161,6 +169,15 @@ namespace Bonsai
                         editorPackageName,
                         updatePackages);
                 }
+                else if (launchResult == EditorResult.InstallPackage)
+                {
+                    return Launcher.LaunchPackageInstall(
+                        packageConfiguration,
+                        editorRepositoryPath,
+                        editorPath,
+                        editorPackageName,
+                        installRequest);
+                }
                 else if (launchResult == EditorResult.OpenGallery)
                 {
                     ConfigurationHelper.SetAssemblyResolve(packageConfiguration);
@@ -190,7 +207,8 @@ namespace Bonsai
                         editorScale,
                         start,
                         debugging,
-                        propertyAssignments);
+                        propertyAssignments,
+                        bootstrapped: pipeHandle != null);
                 }
             }
             else if (displayEnvironmentInfo)
@@ -263,6 +281,7 @@ namespace Bonsai
                     return bootstrapperExitCode;
 
                 var startScreen = launchEditor;
+                var installPackageArgument = default(string);
                 var pipeName = Guid.NewGuid().ToString();
                 var propertyIndices = parser.GetArgumentIndices(PropertyCommand);
                 args = args.Where((arg, i) =>
@@ -274,6 +293,7 @@ namespace Bonsai
                     if (launchEditor && startScreen) launchResult = EditorResult.Exit;
                     if (launchResult == EditorResult.ExportPackage) editorArgs.AddRange(new[] { initialFileName, ExportPackageCommand });
                     else if (launchResult == EditorResult.OpenGallery) editorArgs.Add(GalleryCommand);
+                    else if (launchResult == EditorResult.InstallPackage) editorArgs.Add(installPackageArgument);
                     else if (launchResult == EditorResult.ManagePackages)
                     {
                         editorArgs.AddRange(updatePackages
@@ -354,6 +374,12 @@ namespace Bonsai
                         if (!string.IsNullOrEmpty(initialFileName) && !File.Exists(initialFileName))
                             initialFileName = null;
                         launchResult = (EditorResult)AppResult.GetResult<int>();
+                        if (launchResult == EditorResult.InstallPackage)
+                        {
+                            // The editor closed so a plugin can install a package, after which it opens the same workflow.
+                            installPackageArgument = GetInstallPackageArgument(AppResult.GetValue(PackageInstallService.RequestKey));
+                            if (installPackageArgument == null) launchResult = EditorResult.ReloadEditor;
+                        }
                         propertyAssignments.Clear();
                     }
                 }
@@ -361,6 +387,19 @@ namespace Bonsai
             }
 
             return NormalExitCode;
+        }
+
+        /// <summary>
+        /// Returns the command which asks a new process to install the package the editor left
+        /// in its results, or null when that is not a valid package identifier and version. The
+        /// request is read and written again, so nothing in it can add or change a command on the
+        /// command line of the new process.
+        /// </summary>
+        internal static string GetInstallPackageArgument(string installRequest)
+        {
+            return PackageInstallRequest.TryParse(installRequest, out PackageInstallRequest request)
+                ? InstallPackageCommand + ":" + request
+                : null;
         }
     }
 }

@@ -6,6 +6,7 @@ using System.Linq;
 using System.Reflection;
 using System.Text;
 using System.Windows.Forms.Design;
+using System.Xml.Linq;
 using Bonsai.Design;
 using Bonsai.Expressions;
 
@@ -19,6 +20,7 @@ namespace Bonsai.Editor.GraphModel
     {
         const int MaxCandidates = 10;
         const string NameSeparator = ".";
+        const string WorkflowFileExtension = ".bonsai";
         static readonly Action EmptyAction = () => { };
 
         readonly IServiceProvider serviceProvider;
@@ -30,6 +32,7 @@ namespace Bonsai.Editor.GraphModel
         readonly ISynchronizeInvoke synchronizingObject;
         readonly IUIService uiService;
         readonly Action recoverTransaction;
+        readonly List<PendingWorkflowFile> pendingFiles = new();
         WeakReference<WorkflowEditTransaction> activeTransaction;
         Exception pendingError;
         bool executedCommand;
@@ -133,7 +136,12 @@ namespace Bonsai.Editor.GraphModel
                 return false;
             }
 
-            EndEdit(rollback);
+            var writeError = EndEdit(rollback);
+            if (writeError != null)
+            {
+                throw writeError;
+            }
+
             return true;
         }
 
@@ -190,10 +198,30 @@ namespace Bonsai.Editor.GraphModel
             executedCommand = true;
         }
 
-        private void EndEdit(bool rollback)
+        // Returns the error which stopped the files of a kept batch from being written, in which
+        // case the batch was rolled back instead.
+        private WorkflowEditException EndEdit(bool rollback)
         {
+            WorkflowEditException writeError = null;
+            var wroteFiles = false;
             try
             {
+                // files are only written once the batch is kept, so that a batch which is rolled
+                // back, a dry run included, never touches the file system
+                if (!rollback && pendingFiles.Count > 0)
+                {
+                    try
+                    {
+                        WritePendingFiles();
+                        wroteFiles = true;
+                    }
+                    catch (WorkflowEditException ex)
+                    {
+                        writeError = ex;
+                        rollback = true;
+                    }
+                }
+
                 commandExecutor.EndCompositeCommand();
                 if (rollback && executedCommand && commandExecutor.CanUndo)
                 {
@@ -204,6 +232,7 @@ namespace Bonsai.Editor.GraphModel
             }
             finally
             {
+                pendingFiles.Clear();
                 commandExecutor.StatusChanged -= CommandExecutor_StatusChanged;
                 activeTransaction = null;
                 pendingError = null;
@@ -211,6 +240,15 @@ namespace Bonsai.Editor.GraphModel
                 recoveryPending = false;
                 transactionDepth = 0;
             }
+
+            if (wroteFiles)
+            {
+                // the menu command validates the workflow once the file is saved, which loads
+                // the file into the include node and refreshes the error highlighting
+                editorService.ValidateWorkflow();
+            }
+
+            return writeError;
         }
 
         // Validates that an edit transaction is in progress, and discards any error left
@@ -878,6 +916,201 @@ namespace Bonsai.Editor.GraphModel
                 uiService?.SetUIDirty();
                 viewProvider.InvalidateLayout();
             };
+        }
+
+        #endregion
+
+        #region Save As Workflow
+
+        public string SaveAsWorkflow(string nodePath, string name, bool overwrite)
+        {
+            BeginOperation();
+            var fileName = GetWorkflowFileName(name);
+            var path = ParseNodePath(nodePath);
+            EnsureEditable(path.Parent);
+            var builder = ResolveNode(path);
+            if (ExpressionBuilder.Unwrap(builder) is not GroupWorkflowBuilder groupBuilder)
+            {
+                throw new WorkflowEditException(
+                    $"The node at the path '{nodePath}' is not a group. Group the nodes first, then save the group as a workflow.");
+            }
+
+            // a workflow which was never saved has no project folder, so there is no Extensions
+            // folder to save to, whatever folder the editor happens to be working in
+            var extensionsDirectory = editorService.GetExtensionsDirectory();
+            if (extensionsDirectory == null)
+            {
+                throw CreateUnsavedWorkflowException();
+            }
+
+            var filePath = Path.Combine(extensionsDirectory.FullName, fileName);
+            var includePath = ExtensionWorkflowHelper.GetIncludePath(filePath);
+            if (!overwrite && (File.Exists(filePath) || IsPendingFile(filePath)))
+            {
+                throw new WorkflowEditException(
+                    $"The file '{includePath}' already exists. Choose another name, or ask to overwrite the existing file.");
+            }
+
+            if (ExtensionWorkflowHelper.IncludesItself(groupBuilder, includePath))
+            {
+                throw new WorkflowEditException($"Included workflow '{includePath}' includes itself.");
+            }
+
+            var editor = GetWorkflowEditor(path.Parent);
+            var groupNode = FindGraphNode(editor, builder, path);
+            var serializerWorkflowBuilder = ExtensionWorkflowHelper.CreateWorkflowBuilder(groupNode);
+            var contents = SerializeWorkflow(serializerWorkflowBuilder, includePath, out XElement[] propertiesXml);
+
+            // The file is only written when the transaction is committed. Until then the include
+            // node cannot read it, so the node is given the property values of the group, which
+            // it keeps when it reads the file.
+            var existingNodes = new HashSet<ExpressionBuilder>(editor.Workflow.Select(node => node.Value));
+            var includeBuilder = new IncludeWorkflowBuilder { Path = includePath, PropertiesXml = propertiesXml };
+            editor.ReplaceGraphNode(groupNode, includeBuilder);
+            ThrowPendingError();
+            pendingFiles.Add(new PendingWorkflowFile(filePath, includePath, contents));
+            return GetCreatedNodePath(editor, existingNodes);
+        }
+
+        private static WorkflowEditException CreateUnsavedWorkflowException()
+        {
+            return new WorkflowEditException(
+                "The workflow has not been saved to a file, so it has no project folder for an Extensions folder. " +
+                "Ask the user to save the workflow first.");
+        }
+
+        private static string GetWorkflowFileName(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                throw new WorkflowEditException("The name of the workflow cannot be empty.");
+            }
+
+            var fileName = name.Trim();
+            if (fileName.EndsWith(WorkflowFileExtension, StringComparison.OrdinalIgnoreCase))
+            {
+                fileName = fileName.Substring(0, fileName.Length - WorkflowFileExtension.Length);
+            }
+
+            if (fileName.Trim('.', ' ').Length == 0 ||
+                fileName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            {
+                throw new WorkflowEditException(
+                    $"The name '{name}' is not a valid workflow file name. Use a plain name without any folder, such as 'Camera'.");
+            }
+
+            return fileName + WorkflowFileExtension;
+        }
+
+        private bool IsPendingFile(string filePath)
+        {
+            return pendingFiles.Exists(file => string.Equals(file.FilePath, filePath, StringComparison.OrdinalIgnoreCase));
+        }
+
+        // Serializes the workflow exactly as the menu command saves it, and reads back the
+        // property values an include node of that file stores. The workflow goes through a
+        // temporary file outside the project, because an include node only reads from a file.
+        private static byte[] SerializeWorkflow(WorkflowBuilder workflowBuilder, string includePath, out XElement[] propertiesXml)
+        {
+            var temporaryFileName = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName() + WorkflowFileExtension);
+            try
+            {
+                ElementStore.SaveElement(WorkflowBuilder.Serializer, temporaryFileName, workflowBuilder);
+                var probe = new IncludeWorkflowBuilder { Path = temporaryFileName };
+                _ = probe.ArgumentRange; // loads the included workflow from the file
+                propertiesXml = probe.Workflow != null ? probe.PropertiesXml : null;
+                return File.ReadAllBytes(temporaryFileName);
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is InvalidOperationException)
+            {
+                var message = ex.InnerException != null ? ex.InnerException.Message : ex.Message;
+                throw new WorkflowEditException($"The workflow could not be saved to the file '{includePath}'. {message}", ex);
+            }
+            finally
+            {
+                try { File.Delete(temporaryFileName); }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { }
+            }
+        }
+
+        // Writes the files of the batch being kept, creating the Extensions folder when it is
+        // missing. If any file cannot be written, the files and the folder already written are
+        // put back as they were, so the batch can be rolled back without a trace.
+        private void WritePendingFiles()
+        {
+            var createdDirectories = new List<string>();
+            var writtenFiles = new List<KeyValuePair<string, byte[]>>();
+            var currentFile = default(PendingWorkflowFile);
+            try
+            {
+                foreach (var file in pendingFiles)
+                {
+                    currentFile = file;
+                    var directory = Path.GetDirectoryName(file.FilePath);
+                    if (!Directory.Exists(directory))
+                    {
+                        Directory.CreateDirectory(directory);
+                        createdDirectories.Add(directory);
+                    }
+
+                    var previousContents = File.Exists(file.FilePath) ? File.ReadAllBytes(file.FilePath) : null;
+                    writtenFiles.Add(new KeyValuePair<string, byte[]>(file.FilePath, previousContents));
+                    File.WriteAllBytes(file.FilePath, file.Contents);
+                }
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                RestoreFiles(writtenFiles, createdDirectories);
+                throw new WorkflowEditException(
+                    $"The workflow could not be saved to the file '{currentFile.IncludePath}', so none of the edits were kept. {ex.Message}",
+                    ex);
+            }
+
+            if (createdDirectories.Count > 0)
+            {
+                editorService.OnExtensionsDirectoryCreated();
+            }
+        }
+
+        private static void RestoreFiles(List<KeyValuePair<string, byte[]>> writtenFiles, List<string> createdDirectories)
+        {
+            for (int i = writtenFiles.Count - 1; i >= 0; i--)
+            {
+                var filePath = writtenFiles[i].Key;
+                var previousContents = writtenFiles[i].Value;
+                try
+                {
+                    if (previousContents == null) File.Delete(filePath);
+                    else File.WriteAllBytes(filePath, previousContents);
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                {
+                    // an error here would hide the error which stopped the batch, so the file
+                    // is left as it is
+                }
+            }
+
+            foreach (var directory in createdDirectories)
+            {
+                try { Directory.Delete(directory); }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { }
+            }
+        }
+
+        sealed class PendingWorkflowFile
+        {
+            public PendingWorkflowFile(string filePath, string includePath, byte[] contents)
+            {
+                FilePath = filePath;
+                IncludePath = includePath;
+                Contents = contents;
+            }
+
+            public string FilePath { get; }
+
+            public string IncludePath { get; }
+
+            public byte[] Contents { get; }
         }
 
         #endregion

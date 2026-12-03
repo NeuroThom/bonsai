@@ -23,6 +23,9 @@ namespace Bonsai
 {
     static class Launcher
     {
+        const string InstallPackageCaption = "Install Package";
+        const string InstallPackageRequestError = "The package to install could not be read from '{0}'.";
+
 #if NETFRAMEWORK
         internal static readonly NuGetFramework ProjectFramework = NuGetFramework.ParseFolder("net48");
 #else
@@ -101,6 +104,99 @@ namespace Bonsai
                 editorPath,
                 editorPackageName,
                 updatePackages ? PackageManagerTab.Updates : PackageManagerTab.Browse);
+            return Program.NormalExitCode;
+        }
+
+        internal static int LaunchPackageInstall(
+            PackageConfiguration packageConfiguration,
+            string editorRepositoryPath,
+            string editorPath,
+            PackageIdentity editorPackageName,
+            string installRequest)
+        {
+            // The editor starts again whatever happens here, so failures are shown to the user
+            // and the exit code is always normal.
+            EditorBootstrapper.EnableVisualStyles();
+            if (!PackageInstallRequest.TryParse(installRequest, out PackageInstallRequest request))
+            {
+                MessageBox.Show(
+                    string.Format(InstallPackageRequestError, installRequest),
+                    InstallPackageCaption,
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
+                return Program.NormalExitCode;
+            }
+
+            try
+            {
+                RestoreMissingPackages(
+                    new EditorBootstrapper(editorRepositoryPath),
+                    packageConfiguration,
+                    editorPath,
+                    editorPackageName);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine(ex);
+                MessageBox.Show(ex.Message, InstallPackageCaption, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return Program.NormalExitCode;
+            }
+
+            ConfigurationHelper.SetAssemblyResolve(packageConfiguration, assemblyLock: false);
+            var packageSourceProvider = new PackageSourceProvider(Settings.LoadDefaultSettings(AppDomain.CurrentDomain.BaseDirectory));
+            var packageManager = new LicenseAwarePackageManager(packageSourceProvider, editorRepositoryPath);
+            var logger = new EventLogger();
+            using var dialog = new PackageOperationDialog { ShowInTaskbar = true };
+            EventHandler<RequiringLicenseAcceptanceEventArgs> requiringLicenseHandler = null;
+            requiringLicenseHandler = (sender, e) =>
+            {
+                if (dialog.InvokeRequired) dialog.Invoke(requiringLicenseHandler, sender, e);
+                else
+                {
+                    using var licenseDialog = new LicenseAcceptanceDialog(e.LicensePackages);
+                    e.LicenseAccepted = licenseDialog.ShowDialog(dialog) == DialogResult.Yes;
+                }
+            };
+
+            // The package is installed by a package manager which searches the package source the
+            // user confirmed first, so it installs exactly the version the confirmation named.
+            async Task InstallConfirmedPackageAsync()
+            {
+                var installManager = await PackageInstallService.CreateInstallPackageManagerAsync(
+                    packageManager,
+                    request,
+                    CancellationToken.None);
+                installManager.Logger = logger;
+                installManager.RequiringLicenseAcceptance += requiringLicenseHandler;
+                try
+                {
+                    await PackageInstallService.InstallAsync(
+                        installManager,
+                        ProjectFramework,
+                        packageConfiguration,
+                        editorPath,
+                        editorPackageName,
+                        request,
+                        CancellationToken.None);
+                }
+                finally { installManager.RequiringLicenseAcceptance -= requiringLicenseHandler; }
+            }
+
+            dialog.RegisterEventLogger(logger);
+            dialog.Shown += delegate
+            {
+                InstallConfirmedPackageAsync().ContinueWith(task =>
+                {
+                    // A failure stays on screen until the user closes the dialog.
+                    if (task.IsFaulted) logger.LogError(task.Exception.GetBaseException().Message);
+                    else if (!dialog.IsDisposed)
+                    {
+                        try { dialog.BeginInvoke((Action)dialog.Complete); }
+                        catch (InvalidOperationException) { } // the user closed the dialog
+                    }
+                });
+            };
+            dialog.ShowDialog();
             return Program.NormalExitCode;
         }
 
@@ -190,7 +286,8 @@ namespace Bonsai
             float editorScale,
             bool start,
             bool debugging,
-            Dictionary<string, string> propertyAssignments)
+            Dictionary<string, string> propertyAssignments,
+            bool bootstrapped = false)
         {
             var elementProvider = WorkflowElementLoader.GetWorkflowElementTypes(packageConfiguration);
             var visualizerProvider = TypeVisualizerLoader.GetVisualizerTypes(packageConfiguration);
@@ -230,7 +327,10 @@ namespace Bonsai
             var documentationProvider = new DocumentationProvider(packageConfiguration, packageManager);
             serviceContainer.AddService(typeof(IScriptEnvironment), scriptEnvironment);
             serviceContainer.AddService(typeof(IDocumentationProvider), documentationProvider);
+            var packageInstallService = new PackageInstallService(packageManager, packageConfiguration) { CanRestart = bootstrapped };
+            serviceContainer.AddService(typeof(Design.IPackageInstallService), packageInstallService);
             using var mainForm = new EditorForm(elementProvider, visualizerProvider, serviceContainer, editorScale);
+            packageInstallService.Owner = mainForm;
             mainForm.PluginProvider = EditorPluginLoader.GetEditorPlugins(packageConfiguration);
             try
             {
@@ -249,6 +349,10 @@ namespace Bonsai
                 AppResult.SetResult(editorFlags);
                 AppResult.SetResult(mainForm.FileName);
                 AppResult.SetResult((int)mainForm.EditorResult);
+                if (mainForm.EditorResult == Editor.EditorResult.InstallPackage)
+                {
+                    AppResult.SetValue(PackageInstallService.RequestKey, packageInstallService.PendingRequest?.ToString());
+                }
                 return Program.NormalExitCode;
             }
             finally { cancellation.Cancel(); }

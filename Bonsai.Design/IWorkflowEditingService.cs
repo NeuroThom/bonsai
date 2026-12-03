@@ -212,5 +212,35 @@ namespace Bonsai.Design
         /// </summary>
         /// <param name="nodePaths">The paths of the nodes to disable.</param>
         void Disable(IReadOnlyList<string> nodePaths);
+
+        /// <summary>
+        /// Saves the nested workflow of the specified group node as a workflow file in the
+        /// Extensions folder of the project, and replaces the group node with a node which
+        /// includes that file.
+        /// </summary>
+        /// <remarks>
+        /// This is the save as extension command of the editor without its file dialog. The
+        /// saved workflow keeps the externalized properties of the group, which become the
+        /// properties of the include node, and the include node stores the path of the file
+        /// relative to the project folder. The file, and the Extensions folder when it is
+        /// missing, are written only when the transaction is committed, so a transaction
+        /// disposed without being committed leaves the file system untouched. Until then the
+        /// include node cannot read the file, so later edits in the same transaction cannot
+        /// rely on the properties of the include node. Undoing the edit afterwards restores
+        /// the group node and leaves the file in place, as the menu command does. The
+        /// workflow must have been saved to a file, so that it has a project folder for the
+        /// Extensions folder.
+        /// </remarks>
+        /// <param name="nodePath">The path of the group node to save.</param>
+        /// <param name="name">
+        /// The name of the workflow file, without any folder. The .bonsai extension is added
+        /// when it is missing.
+        /// </param>
+        /// <param name="overwrite">
+        /// <see langword="true"/> to replace a file which already has the same name;
+        /// <see langword="false"/> to refuse the edit when the file already exists.
+        /// </param>
+        /// <returns>The path of the node which includes the saved workflow.</returns>
+        string SaveAsWorkflow(string nodePath, string name, bool overwrite);
     }
 }

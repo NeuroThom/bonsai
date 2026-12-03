@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.ComponentModel.Design;
 using System.IO;
 using System.Linq;
@@ -565,6 +566,364 @@ namespace Bonsai.Editor.Tests
             var operators = service.FindOperators(GroupOperator, maxResults: 10);
             Assert.AreEqual(expected: 1, operators.Count);
             Assert.AreEqual(expected: ElementCategory.Workflow, operators[0].ElementCategory);
+        }
+
+        // Runs a test inside a temporary project folder, which becomes the current directory
+        // because include paths are relative to it, as they are in the editor.
+        static void InTemporaryProject(Action<DirectoryInfo> test)
+        {
+            var currentDirectory = Environment.CurrentDirectory;
+            var projectDirectory = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), Path.GetRandomFileName()));
+            try
+            {
+                Environment.CurrentDirectory = projectDirectory.FullName;
+                test(projectDirectory);
+            }
+            finally
+            {
+                Environment.CurrentDirectory = currentDirectory;
+                projectDirectory.Delete(recursive: true);
+            }
+        }
+
+        (WorkflowEditingService service, WorkflowEditor editor, MockGraphView graphView) CreateSaveAsService(
+            DirectoryInfo projectDirectory,
+            ExpressionBuilderGraph workflow)
+        {
+            var (service, editor, graphView) = CreateMockEditingService(workflow);
+            graphView.EditorService.ExtensionsDirectory = new DirectoryInfo(Path.Combine(projectDirectory.FullName, "Extensions"));
+            return (service, editor, graphView);
+        }
+
+        static ExpressionBuilderGraph CreateGroupWithExternalizedProperty(out GroupWorkflowBuilder groupBuilder)
+        {
+            var nestedGraph = new ExpressionBuilderGraph();
+            var timer = new CombinatorBuilder { Combinator = new Reactive.Timer { Period = TimeSpan.FromSeconds(3) } };
+            var timerNode = nestedGraph.Add(timer);
+            var mappingNode = nestedGraph.Add(new ExternalizedMappingBuilder
+            {
+                ExternalizedProperties = { new ExternalizedMapping { Name = nameof(Reactive.Timer.Period) } }
+            });
+            var outputNode = nestedGraph.Add(new WorkflowOutputBuilder());
+            nestedGraph.AddEdge(mappingNode, timerNode, new ExpressionBuilderArgument());
+            nestedGraph.AddEdge(timerNode, outputNode, new ExpressionBuilderArgument());
+            groupBuilder = new GroupWorkflowBuilder(nestedGraph) { Name = "Ticks", Description = "Ticks at a fixed period." };
+
+            var workflow = new ExpressionBuilderGraph();
+            workflow.Add(groupBuilder);
+            return workflow.ToInspectableGraph();
+        }
+
+        [TestMethod]
+        [DoNotParallelize]
+        public void SaveAsWorkflow_GroupNode_SavesFileAndReplacesWithInclude()
+        {
+            InTemporaryProject(projectDirectory =>
+            {
+                var workflow = EditorHelper.CreateEditorGraph("A", "B");
+                var (service, editor, graphView) = CreateSaveAsService(projectDirectory, workflow);
+                var assertSingleUndoEntry = ExpectSingleUndoEntry(graphView, editor);
+                string nodePath;
+                using (var transaction = service.BeginEdit("save a group as a workflow"))
+                {
+                    nodePath = service.SaveAsWorkflow("1", "Shared", overwrite: false);
+                    transaction.Commit();
+                }
+
+                var filePath = Path.Combine(projectDirectory.FullName, "Extensions", "Shared.bonsai");
+                Assert.IsTrue(File.Exists(filePath));
+                Assert.AreEqual(expected: 2, editor.Workflow.Count);
+                var includeNode = editor.Workflow.Single(node => ExpressionBuilder.Unwrap(node.Value) is IncludeWorkflowBuilder);
+                var includeBuilder = (IncludeWorkflowBuilder)ExpressionBuilder.Unwrap(includeNode.Value);
+                Assert.AreEqual(expected: Path.Combine("Extensions", "Shared.bonsai"), includeBuilder.Path);
+                Assert.AreEqual(
+                    expected: WorkflowEditorPath.GetBuilderPath(
+                        (WorkflowBuilder)graphView.ServiceProvider.GetService(typeof(WorkflowBuilder)),
+                        includeNode.Value).ToString(),
+                    nodePath);
+                Assert.AreEqual(expected: 1, graphView.EditorService.ValidateWorkflowRequests);
+
+                // undo brings the group back and, as the menu command does, leaves the file
+                assertSingleUndoEntry();
+                Assert.IsTrue(File.Exists(filePath));
+            });
+        }
+
+        [TestMethod]
+        [DoNotParallelize]
+        public void SaveAsWorkflow_IncludePath_MatchesTheMenuCommand()
+        {
+            InTemporaryProject(projectDirectory =>
+            {
+                var workflow = EditorHelper.CreateEditorGraph("A");
+                var (service, editor, _) = CreateSaveAsService(projectDirectory, workflow);
+                using (var transaction = service.BeginEdit("save a group as a workflow"))
+                {
+                    service.SaveAsWorkflow("0", "Shared.bonsai", overwrite: false);
+                    transaction.Commit();
+                }
+
+                // the menu command stores the project relative path of the file it saved
+                var fileName = Path.Combine(projectDirectory.FullName, "Extensions", "Shared.bonsai");
+                var includeBuilder = (IncludeWorkflowBuilder)ExpressionBuilder.Unwrap(editor.Workflow[0].Value);
+                Assert.AreEqual(expected: PathConvert.GetProjectPath(fileName), includeBuilder.Path);
+            });
+        }
+
+        [TestMethod]
+        [DoNotParallelize]
+        public void SaveAsWorkflow_ExternalizedProperty_IsKeptByTheInclude()
+        {
+            InTemporaryProject(projectDirectory =>
+            {
+                var workflow = CreateGroupWithExternalizedProperty(out var groupBuilder);
+                var (service, editor, _) = CreateSaveAsService(projectDirectory, workflow);
+                using (var transaction = service.BeginEdit("save a group as a workflow"))
+                {
+                    service.SaveAsWorkflow("0", "Ticks", overwrite: false);
+                    transaction.Commit();
+                }
+
+                var filePath = Path.Combine(projectDirectory.FullName, "Extensions", "Ticks.bonsai");
+                var saved = ElementStore.LoadWorkflow(filePath, out _);
+                Assert.AreEqual(expected: "Ticks at a fixed period.", saved.Description);
+                var mapping = saved.Workflow.Select(node => node.Value).OfType<ExternalizedMappingBuilder>().Single();
+                Assert.AreEqual(expected: nameof(Reactive.Timer.Period), mapping.ExternalizedProperties.Single().Name);
+
+                // the include node exposes the externalized property with the value the group had
+                var includeBuilder = (IncludeWorkflowBuilder)ExpressionBuilder.Unwrap(editor.Workflow[0].Value);
+                _ = includeBuilder.ArgumentRange; // loads the included workflow from the file
+                Assert.IsNotNull(includeBuilder.Workflow, "The include node did not load the saved file.");
+                var property = TypeDescriptor.GetProperties(includeBuilder)[nameof(Reactive.Timer.Period)];
+                Assert.IsNotNull(property, "The include node does not expose the externalized property.");
+                Assert.AreEqual(expected: TimeSpan.FromSeconds(3), property.GetValue(includeBuilder));
+            });
+        }
+
+        [TestMethod]
+        [DoNotParallelize]
+        public void SaveAsWorkflow_ExistingFile_RefusesUnlessOverwriteIsSet()
+        {
+            InTemporaryProject(projectDirectory =>
+            {
+                var extensions = Directory.CreateDirectory(Path.Combine(projectDirectory.FullName, "Extensions"));
+                var filePath = Path.Combine(extensions.FullName, "Shared.bonsai");
+                File.WriteAllText(filePath, "existing");
+
+                var workflow = EditorHelper.CreateEditorGraph("A");
+                var (service, editor, _) = CreateSaveAsService(projectDirectory, workflow);
+                var nodeSequence = editor.Workflow.ToArray();
+                var exception = Assert.ThrowsException<WorkflowEditException>(() =>
+                {
+                    using var transaction = service.BeginEdit("save a group as a workflow");
+                    service.SaveAsWorkflow("0", "Shared", overwrite: false);
+                    transaction.Commit();
+                });
+
+                Assert.IsTrue(exception.Message.Contains("already exists"));
+                Assert.AreEqual(expected: "existing", File.ReadAllText(filePath));
+                CollectionAssert.AreEqual(nodeSequence, editor.Workflow.ToArray());
+
+                using (var transaction = service.BeginEdit("save a group as a workflow"))
+                {
+                    service.SaveAsWorkflow("0", "Shared", overwrite: true);
+                    transaction.Commit();
+                }
+
+                Assert.AreNotEqual(notExpected: "existing", File.ReadAllText(filePath));
+                Assert.IsInstanceOfType(ExpressionBuilder.Unwrap(editor.Workflow[0].Value), typeof(IncludeWorkflowBuilder));
+            });
+        }
+
+        [TestMethod]
+        [DoNotParallelize]
+        public void SaveAsWorkflow_TransactionRolledBack_RestoresTheFiles()
+        {
+            InTemporaryProject(projectDirectory =>
+            {
+                var extensions = Directory.CreateDirectory(Path.Combine(projectDirectory.FullName, "Extensions"));
+                var existingPath = Path.Combine(extensions.FullName, "Existing.bonsai");
+                File.WriteAllText(existingPath, "existing");
+
+                var workflow = EditorHelper.CreateEditorGraph("A", "B");
+                var (service, editor, graphView) = CreateSaveAsService(projectDirectory, workflow);
+                var nodeSequence = editor.Workflow.ToArray();
+                using (var transaction = service.BeginEdit("a dry run"))
+                {
+                    service.SaveAsWorkflow("0", "Created", overwrite: false);
+                    service.SaveAsWorkflow("1", "Existing", overwrite: true);
+                }
+
+                Assert.IsFalse(File.Exists(Path.Combine(extensions.FullName, "Created.bonsai")));
+                Assert.AreEqual(expected: "existing", File.ReadAllText(existingPath));
+                CollectionAssert.AreEqual(nodeSequence, editor.Workflow.ToArray());
+                Assert.IsFalse(graphView.CommandExecutor.CanUndo);
+            });
+        }
+
+        [TestMethod]
+        [DoNotParallelize]
+        public void SaveAsWorkflow_NodeIsNotAGroup_ThrowsEditException()
+        {
+            InTemporaryProject(projectDirectory =>
+            {
+                var (service, editor, _) = CreateSaveAsService(projectDirectory, null);
+                using var transaction = service.BeginEdit("save a timer as a workflow");
+                var nodePath = service.CreateNode(string.Empty, TimerOperator, null, branch: false);
+                var exception = Assert.ThrowsException<WorkflowEditException>(
+                    () => service.SaveAsWorkflow(nodePath, "Timer", overwrite: false));
+                Assert.IsTrue(exception.Message.Contains("not a group"));
+                Assert.IsFalse(Directory.Exists(Path.Combine(projectDirectory.FullName, "Extensions")));
+            });
+        }
+
+        [TestMethod]
+        [DoNotParallelize]
+        public void SaveAsWorkflow_NameWithFolder_ThrowsEditException()
+        {
+            InTemporaryProject(projectDirectory =>
+            {
+                var workflow = EditorHelper.CreateEditorGraph("A");
+                var (service, _, _) = CreateSaveAsService(projectDirectory, workflow);
+                using var transaction = service.BeginEdit("save a group outside the project");
+                Assert.ThrowsException<WorkflowEditException>(
+                    () => service.SaveAsWorkflow("0", @"..\Outside", overwrite: false));
+                Assert.ThrowsException<WorkflowEditException>(
+                    () => service.SaveAsWorkflow("0", " ", overwrite: false));
+            });
+        }
+
+        [TestMethod]
+        public void SaveAsWorkflow_UnsavedWorkflow_ThrowsEditException()
+        {
+            var workflow = EditorHelper.CreateEditorGraph("A");
+            var (service, editor, _) = CreateMockEditingService(workflow);
+            using var transaction = service.BeginEdit("save a group of an unsaved workflow");
+            var exception = Assert.ThrowsException<WorkflowEditException>(
+                () => service.SaveAsWorkflow("0", "Shared", overwrite: false));
+            Assert.IsTrue(exception.Message.Contains("save the workflow first"));
+            Assert.IsInstanceOfType(ExpressionBuilder.Unwrap(editor.Workflow[0].Value), typeof(GroupWorkflowBuilder));
+        }
+
+        [TestMethod]
+        [DoNotParallelize]
+        public void SaveAsWorkflow_GroupIncludesTheTargetFile_ThrowsEditException()
+        {
+            InTemporaryProject(projectDirectory =>
+            {
+                var nestedGraph = new ExpressionBuilderGraph();
+                nestedGraph.Add(new IncludeWorkflowBuilder { Path = Path.Combine("Extensions", "Shared.bonsai") });
+                var workflow = new ExpressionBuilderGraph();
+                workflow.Add(new GroupWorkflowBuilder(nestedGraph));
+                var (service, _, _) = CreateSaveAsService(projectDirectory, workflow.ToInspectableGraph());
+                using var transaction = service.BeginEdit("save a group which includes itself");
+                var exception = Assert.ThrowsException<WorkflowEditException>(
+                    () => service.SaveAsWorkflow("0", "Shared", overwrite: false));
+                Assert.IsTrue(exception.Message.Contains("includes itself"));
+            });
+        }
+
+        [TestMethod]
+        [DoNotParallelize]
+        public void SaveAsWorkflow_DryRunWithoutExtensionsFolder_LeavesNoFolder()
+        {
+            InTemporaryProject(projectDirectory =>
+            {
+                var workflow = CreateGroupWithExternalizedProperty(out _);
+                var (service, editor, graphView) = CreateSaveAsService(projectDirectory, workflow);
+                var nodeSequence = editor.Workflow.ToArray();
+                string xml;
+                using (var transaction = service.BeginEdit("a dry run"))
+                {
+                    service.SaveAsWorkflow("0", "Ticks", overwrite: false);
+                    xml = service.GetWorkflowXml(string.Empty);
+                }
+
+                // the dry run still reports the include node, with the values of the group
+                StringAssert.Contains(xml, "IncludeWorkflow");
+                StringAssert.Contains(xml, "PT3S");
+                Assert.IsFalse(Directory.Exists(Path.Combine(projectDirectory.FullName, "Extensions")));
+                Assert.AreEqual(expected: 0, graphView.EditorService.ExtensionsDirectoryCreatedNotifications);
+                Assert.AreEqual(expected: 0, graphView.EditorService.ValidateWorkflowRequests);
+                CollectionAssert.AreEqual(nodeSequence, editor.Workflow.ToArray());
+            });
+        }
+
+        [TestMethod]
+        [DoNotParallelize]
+        public void SaveAsWorkflow_DryRunOverwritingAFile_NeverTouchesTheFile()
+        {
+            InTemporaryProject(projectDirectory =>
+            {
+                var extensions = Directory.CreateDirectory(Path.Combine(projectDirectory.FullName, "Extensions"));
+                var existingPath = Path.Combine(extensions.FullName, "Shared.bonsai");
+                File.WriteAllText(existingPath, "existing");
+                var lastWriteTime = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+                File.SetLastWriteTimeUtc(existingPath, lastWriteTime);
+
+                var workflow = EditorHelper.CreateEditorGraph("A");
+                var (service, _, graphView) = CreateSaveAsService(projectDirectory, workflow);
+                using (var transaction = service.BeginEdit("a dry run"))
+                {
+                    service.SaveAsWorkflow("0", "Shared", overwrite: true);
+                }
+
+                Assert.AreEqual(expected: "existing", File.ReadAllText(existingPath));
+                Assert.AreEqual(expected: lastWriteTime, File.GetLastWriteTimeUtc(existingPath));
+                Assert.AreEqual(expected: 1, extensions.GetFiles().Length);
+                Assert.AreEqual(expected: 0, graphView.EditorService.ExtensionsDirectoryCreatedNotifications);
+            });
+        }
+
+        [TestMethod]
+        [DoNotParallelize]
+        public void SaveAsWorkflow_LaterEditFails_RollbackLeavesNoTrace()
+        {
+            InTemporaryProject(projectDirectory =>
+            {
+                var workflow = EditorHelper.CreateEditorGraph("A", "B");
+                var (service, editor, graphView) = CreateSaveAsService(projectDirectory, workflow);
+                var nodeSequence = editor.Workflow.ToArray();
+                Assert.ThrowsException<WorkflowEditException>(() =>
+                {
+                    using var transaction = service.BeginEdit("save a group, then fail");
+                    service.SaveAsWorkflow("0", "Shared", overwrite: false);
+                    service.Delete(new[] { "9" });
+                    transaction.Commit();
+                });
+
+                Assert.IsFalse(Directory.Exists(Path.Combine(projectDirectory.FullName, "Extensions")));
+                Assert.AreEqual(expected: 0, graphView.EditorService.ExtensionsDirectoryCreatedNotifications);
+                CollectionAssert.AreEqual(nodeSequence, editor.Workflow.ToArray());
+                Assert.IsFalse(graphView.CommandExecutor.CanUndo);
+            });
+        }
+
+        [TestMethod]
+        [DoNotParallelize]
+        public void SaveAsWorkflow_Commit_CreatesTheExtensionsFolderAndNotifiesOnce()
+        {
+            InTemporaryProject(projectDirectory =>
+            {
+                var workflow = EditorHelper.CreateEditorGraph("A", "B");
+                var (service, _, graphView) = CreateSaveAsService(projectDirectory, workflow);
+                using (var transaction = service.BeginEdit("save two groups as workflows"))
+                {
+                    service.SaveAsWorkflow("0", "First", overwrite: false);
+                    Assert.IsFalse(Directory.Exists(Path.Combine(projectDirectory.FullName, "Extensions")));
+                    Assert.ThrowsException<WorkflowEditException>(
+                        () => service.SaveAsWorkflow("1", "First", overwrite: false),
+                        "a file the batch is about to write counts as an existing file");
+                    service.SaveAsWorkflow("1", "Second", overwrite: false);
+                    transaction.Commit();
+                }
+
+                var extensions = Path.Combine(projectDirectory.FullName, "Extensions");
+                Assert.IsTrue(File.Exists(Path.Combine(extensions, "First.bonsai")));
+                Assert.IsTrue(File.Exists(Path.Combine(extensions, "Second.bonsai")));
+                Assert.AreEqual(expected: 1, graphView.EditorService.ExtensionsDirectoryCreatedNotifications);
+                Assert.AreEqual(expected: 1, graphView.EditorService.ValidateWorkflowRequests);
+            });
         }
 
         [TestMethod]

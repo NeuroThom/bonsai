@@ -1097,11 +1097,9 @@ namespace Bonsai.Editor
                 }
             }
 
-            var includePath = PathConvert.GetProjectPath(fileName);
+            var includePath = ExtensionWorkflowHelper.GetIncludePath(fileName);
             var groupBuilder = (GroupWorkflowBuilder)ExpressionBuilder.Unwrap(groupNode.Value);
-            if (groupBuilder.Workflow.Descendants().Any(builder =>
-                    builder is IncludeWorkflowBuilder includeBuilder &&
-                    includeBuilder.Path == includePath))
+            if (ExtensionWorkflowHelper.IncludesItself(groupBuilder, includePath))
             {
                 var errorMessage = string.Format("Included workflow '{0}' includes itself.", includePath);
                 MessageBox.Show(this, errorMessage, Resources.SaveElement_Error_Caption, MessageBoxButtons.OK, MessageBoxIcon.Error);
@@ -1110,10 +1108,7 @@ namespace Bonsai.Editor
             }
 
             groupBuilder.Name = Path.GetFileNameWithoutExtension(fileName);
-            var selectedElements = LayeredGraphExtensions.ToWorkflow(new[] { groupNode });
-            groupBuilder = (GroupWorkflowBuilder)selectedElements.Single().Value;
-            var serializerWorkflowBuilder = new WorkflowBuilder(groupBuilder.Workflow);
-            serializerWorkflowBuilder.Description = groupBuilder.Description;
+            var serializerWorkflowBuilder = ExtensionWorkflowHelper.CreateWorkflowBuilder(groupNode);
             if (SaveWorkflowBuilder(fileName, serializerWorkflowBuilder) && model.CanEdit)
             {
                 var includeBuilder = new IncludeWorkflowBuilder { Path = includePath };
@@ -2906,6 +2901,24 @@ namespace Bonsai.Editor
                 }
 
                 return siteForm.extensionsPath;
+            }
+
+            public DirectoryInfo GetExtensionsDirectory()
+            {
+                // a workflow which has never been saved has no project folder of its own yet,
+                // even though the editor keeps an extensions path for the current directory
+                if (string.IsNullOrEmpty(siteForm.FileName))
+                {
+                    return null;
+                }
+
+                return siteForm.extensionsPath;
+            }
+
+            public void OnExtensionsDirectoryCreated()
+            {
+                siteForm.extensionsPath.Refresh();
+                siteForm.OnExtensionsDirectoryChanged(EventArgs.Empty);
             }
 
             public WorkflowBuilder LoadWorkflow(string fileName)

@@ -67,6 +67,27 @@ namespace Bonsai
             Values[typeof(TResult).FullName] = result.ToString();
         }
 
+        // Results are keyed by type, so a second value of the same type needs a key of its own.
+        public static string GetValue(string key)
+        {
+            if (Values != null && Values.TryGetValue(key, out string value))
+            {
+                return value;
+            }
+
+            return null;
+        }
+
+        public static void SetValue(string key, string value)
+        {
+            if (Values == null)
+            {
+                throw new InvalidOperationException("No output stream has been opened for writing.");
+            }
+
+            Values[key] = value;
+        }
+
         class AnonymousDisposable : IDisposable
         {
             private Action disposeAction;
